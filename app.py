@@ -11,6 +11,7 @@ import re
 import time
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlencode
 
 import fitz  # PyMuPDF
 import pandas as pd
@@ -46,12 +47,45 @@ AVAILABLE_MODELS = [
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
 REQUEST_TIMEOUT = 20
 GROQ_TIMEOUT = 60
-CHUNK_CHAR_LIMIT = 8000  # Conservative chunk size for free-tier token limits
-MAX_CHUNKS_PER_PAPER = 3  # Cap chunks per paper to reduce 429 rate limits
-INTER_CALL_SLEEP_SECONDS = 1.5
+CHUNK_CHAR_LIMIT = 14000
+MAX_CHUNKS_PER_PAPER = 15
+INTER_CALL_SLEEP_SECONDS = 2.5
 QUOTE_MATCH_THRESHOLD = 82  # RapidFuzz partial_ratio threshold (0-100)
 
 USER_AGENT = "MultiAgentResearchAssistant/1.0 (Academic Research Tool; Streamlit)"
+
+
+def _safe_http_get(
+    base_url: str,
+    params: Optional[Dict[str, Any]] = None,
+    timeout: int = REQUEST_TIMEOUT,
+) -> requests.Response:
+    """Builds a clean encoded URL and executes a fresh GET request."""
+    clean_base = str(base_url or "").strip()
+    if not clean_base.startswith(("https://", "http://")):
+        raise ValueError(f"Invalid URL scheme for '{clean_base}'")
+
+    if params:
+        clean_params = {
+            str(k).strip(): str(v).strip()
+            for k, v in params.items()
+            if v is not None
+        }
+        sep = "&" if "?" in clean_base else "?"
+        full_url = f"{clean_base}{sep}{urlencode(clean_params)}"
+    else:
+        full_url = clean_base
+
+    req = requests.Request(
+        method="GET",
+        url=full_url,
+        headers={"User-Agent": USER_AGENT, "Accept": "*/*"},
+    )
+    prepared = req.prepare()
+    with requests.Session() as sess:
+        resp = sess.send(prepared, timeout=timeout, allow_redirects=True)
+    resp.raise_for_status()
+    return resp
 
 
 # ==============================================================================
@@ -103,18 +137,19 @@ class GroqClient:
         for attempt in range(max_retries):
             try:
                 time.sleep(INTER_CALL_SLEEP_SECONDS)
-                resp = requests.post(
-                    url,
-                    headers=headers,
-                    json=payload,
-                    timeout=GROQ_TIMEOUT,
-                )
+                with requests.Session() as sess:
+                    resp = sess.post(
+                        url,
+                        headers=headers,
+                        json=payload,
+                        timeout=GROQ_TIMEOUT,
+                    )
                 if resp.status_code == 429:
                     retry_after = resp.headers.get("Retry-After")
                     if retry_after and retry_after.isdigit():
-                        wait_s = min(max(int(retry_after), 3), 30)
+                        wait_s = min(max(int(retry_after), 3), 35)
                     else:
-                        wait_s = min(4 * (2 ** attempt), 30)
+                        wait_s = min(4 * (2 ** attempt), 35)
                     last_err = RuntimeError(
                         f"Groq rate limit (429) hit; waited {wait_s}s and retried."
                     )
@@ -416,7 +451,7 @@ class PaperSearchAgent:
         service_notes: List[str] = []
 
         queries = [
-            _normalize_whitespace(s.get("title", ""))[:90]
+            _normalize_whitespace(s.get("title", ""))[:80]
             for s in summaries[:2]
             if _normalize_whitespace(s.get("title", ""))
         ]
@@ -424,21 +459,24 @@ class PaperSearchAgent:
             return [], ["No paper titles available for related paper search."]
 
         for q in queries:
-            if len(q.strip()) < 6:
+            clean_q = re.sub(r"[^\w\s-]", " ", q)
+            clean_q = _normalize_whitespace(clean_q)[:70]
+            if len(clean_q) < 6:
                 continue
-            arxiv_items, arxiv_err = self._search_arxiv(q, max_results=3)
+
+            arxiv_items, arxiv_err = self._search_arxiv(clean_q, max_results=3)
             if arxiv_err:
-                service_notes.append(f"arXiv warning for '{q[:35]}...': {arxiv_err}")
+                service_notes.append(f"arXiv warning for '{clean_q[:35]}...': {arxiv_err}")
             results.extend(arxiv_items)
 
-            cr_items, cr_err = self._search_crossref(q, max_results=3)
+            cr_items, cr_err = self._search_crossref(clean_q, max_results=3)
             if cr_err:
-                service_notes.append(f"Crossref warning for '{q[:35]}...': {cr_err}")
+                service_notes.append(f"Crossref warning for '{clean_q[:35]}...': {cr_err}")
             results.extend(cr_items)
 
-            ss_items, ss_err = self._search_semantic_scholar(q, max_results=3)
+            ss_items, ss_err = self._search_semantic_scholar(clean_q, max_results=3)
             if ss_err:
-                service_notes.append(f"Semantic Scholar warning for '{q[:35]}...': {ss_err}")
+                service_notes.append(f"Semantic Scholar warning for '{clean_q[:35]}...': {ss_err}")
             results.extend(ss_items)
 
         deduped = self._deduplicate(results)
@@ -446,15 +484,12 @@ class PaperSearchAgent:
 
     @staticmethod
     def _search_arxiv(query: str, max_results: int = 3) -> Tuple[List[Dict[str, Any]], Optional[str]]:
-        url = "[https://export.arxiv.org/api/query](https://export.arxiv.org/api/query)"
         try:
-            resp = requests.get(
-                url,
-                params={"search_query": f"all:{query}", "start": 0, "max_results": max_results},
-                headers={"User-Agent": USER_AGENT},
+            resp = _safe_http_get(
+                "[https://export.arxiv.org/api/query](https://export.arxiv.org/api/query)",
+                params={"search_query": f"all:{query}", "start": "0", "max_results": str(max_results)},
                 timeout=REQUEST_TIMEOUT,
             )
-            resp.raise_for_status()
             root = ET.fromstring(resp.text)
             ns = {"atom": "[http://www.w3.org/2005/Atom](http://www.w3.org/2005/Atom)"}
             items: List[Dict[str, Any]] = []
@@ -483,15 +518,12 @@ class PaperSearchAgent:
 
     @staticmethod
     def _search_crossref(query: str, max_results: int = 3) -> Tuple[List[Dict[str, Any]], Optional[str]]:
-        url = "[https://api.crossref.org/works](https://api.crossref.org/works)"
         try:
-            resp = requests.get(
-                url,
-                params={"query": query, "rows": max_results},
-                headers={"User-Agent": USER_AGENT},
+            resp = _safe_http_get(
+                "[https://api.crossref.org/works](https://api.crossref.org/works)",
+                params={"query": query, "rows": str(max_results)},
                 timeout=REQUEST_TIMEOUT,
             )
-            resp.raise_for_status()
             items: List[Dict[str, Any]] = []
             for row in resp.json().get("message", {}).get("items", []):
                 title_list = row.get("title") or []
@@ -527,19 +559,16 @@ class PaperSearchAgent:
     def _search_semantic_scholar(
         query: str, max_results: int = 3
     ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
-        url = "[https://api.semanticscholar.org/graph/v1/paper/search](https://api.semanticscholar.org/graph/v1/paper/search)"
         try:
-            resp = requests.get(
-                url,
+            resp = _safe_http_get(
+                "[https://api.semanticscholar.org/graph/v1/paper/search](https://api.semanticscholar.org/graph/v1/paper/search)",
                 params={
                     "query": query,
-                    "limit": max_results,
+                    "limit": str(max_results),
                     "fields": "title,authors,year,externalIds,url",
                 },
-                headers={"User-Agent": USER_AGENT},
                 timeout=REQUEST_TIMEOUT,
             )
-            resp.raise_for_status()
             items: List[Dict[str, Any]] = []
             for row in resp.json().get("data", []):
                 title = _normalize_whitespace(row.get("title", ""))
@@ -763,35 +792,36 @@ class CitationCheckerAgent:
 
     def _check_single_reference(self, raw_ref: str, doi: str) -> Dict[str, str]:
         api_failed = False
-        req_headers = {"User-Agent": USER_AGENT}
 
         if doi:
-            doi_url = f"[https://api.crossref.org/works/](https://api.crossref.org/works/){doi}"
-            try:
-                resp = requests.get(doi_url, headers=req_headers, timeout=REQUEST_TIMEOUT)
-                if resp.status_code == 200:
-                    msg = resp.json().get("message", {})
-                    title_list = msg.get("title") or []
-                    matched_title = title_list[0] if title_list else doi
-                    return {
-                        "status": "Verified",
-                        "matched_title": matched_title,
-                        "source": "Crossref (DOI)",
-                        "note": "DOI resolved directly.",
-                    }
-                elif resp.status_code == 404:
-                    pass
-                else:
+            clean_doi = re.sub(r"[^\w./-]", "", doi.strip())
+            if clean_doi:
+                try:
+                    resp = _safe_http_get(
+                        f"[https://api.crossref.org/works/](https://api.crossref.org/works/){clean_doi}",
+                        timeout=REQUEST_TIMEOUT,
+                    )
+                    if resp.status_code == 200:
+                        msg = resp.json().get("message", {})
+                        title_list = msg.get("title") or []
+                        matched_title = title_list[0] if title_list else clean_doi
+                        return {
+                            "status": "Verified",
+                            "matched_title": matched_title,
+                            "source": "Crossref (DOI)",
+                            "note": "DOI resolved directly.",
+                        }
+                except requests.HTTPError as http_exc:
+                    if http_exc.response is None or http_exc.response.status_code != 404:
+                        api_failed = True
+                except Exception:
                     api_failed = True
-            except Exception:
-                api_failed = True
 
-        works_url = "[https://api.crossref.org/works](https://api.crossref.org/works)"
+        clean_ref = _normalize_whitespace(re.sub(r"[^\w\s.,-]", " ", raw_ref))[:180]
         try:
-            resp = requests.get(
-                works_url,
-                params={"query.bibliographic": raw_ref[:200], "rows": 1},
-                headers=req_headers,
+            resp = _safe_http_get(
+                "[https://api.crossref.org/works](https://api.crossref.org/works)",
+                params={"query.bibliographic": clean_ref, "rows": "1"},
                 timeout=REQUEST_TIMEOUT,
             )
             if resp.status_code == 200:
@@ -819,8 +849,7 @@ class CitationCheckerAgent:
                     "source": "Crossref",
                     "note": "Not found does not mean fake; may be a preprint, book, or older venue.",
                 }
-            else:
-                api_failed = True
+            api_failed = True
         except Exception:
             api_failed = True
 
