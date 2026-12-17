@@ -1192,4 +1192,124 @@ def main() -> None:
         [
             {
                 "Paper ID": s["paper_id"],
-                "Title": s.get("title", "
+                "Title": s.get("title", "Not stated"),
+                "Objective": s.get("objective", "Not stated"),
+                "Method": s.get("method", "Not stated"),
+                "Dataset": s.get("dataset", "Not stated"),
+                "Results": s.get("results", "Not stated"),
+                "Limitations": s.get("limitations", "Not stated"),
+                "Future Work": s.get("future_work", "Not stated"),
+            }
+            for s in summaries
+        ]
+    )
+
+    # Download buttons
+    col_dl1, col_dl2 = st.columns(2)
+    with col_dl1:
+        pdf_bytes = generate_pdf_report(
+            summaries=summaries,
+            gaps=res["gaps"],
+            citations=res["citations"],
+            review_text=res["review_text"],
+        )
+        st.download_button(
+            label="Download PDF Report",
+            data=pdf_bytes,
+            file_name="research_assistant_report.pdf",
+            mime="application/pdf",
+        )
+    with col_dl2:
+        st.download_button(
+            label="Download Comparison CSV",
+            data=comp_df.to_csv(index=False).encode("utf-8"),
+            file_name="comparison_matrix.csv",
+            mime="text/csv",
+        )
+
+    tabs = st.tabs(
+        [
+            "Summaries",
+            "Comparison Matrix",
+            "Research Gaps",
+            "Citations",
+            "Related Papers",
+            "Literature Review",
+        ]
+    )
+
+    # Tab 1: Summaries
+    with tabs[0]:
+        for s in summaries:
+            with st.expander(f"[{s['paper_id']}] {s.get('title', 'Untitled')}", expanded=True):
+                if s.get("skipped_pages"):
+                    st.warning(
+                        f"Skipped pages due to free-tier chunk limits: {s['skipped_pages']}"
+                    )
+                st.markdown(f"**Objective:** {s.get('objective', 'Not stated')}")
+                st.markdown(f"**Method:** {s.get('method', 'Not stated')}")
+                st.markdown(f"**Dataset:** {s.get('dataset', 'Not stated')}")
+                st.markdown(f"**Results:** {s.get('results', 'Not stated')}")
+                st.markdown(f"**Limitations:** {s.get('limitations', 'Not stated')}")
+                st.markdown(f"**Future Work:** {s.get('future_work', 'Not stated')}")
+
+    # Tab 2: Comparison Matrix
+    with tabs[1]:
+        st.dataframe(comp_df, use_container_width=True, hide_index=True)
+
+    # Tab 3: Research Gaps
+    with tabs[2]:
+        st.caption(
+            "Confidence Score (0–100) is a **heuristic, not a probability**: "
+            "`70 × (supporting papers / total papers) + 30 × (verified quotes / quotes proposed)`. "
+            "All quotes are checked verbatim against the PDF text using RapidFuzz."
+        )
+        gaps = res["gaps"]
+        if not gaps:
+            st.info("No quote-verified research gaps remained after RapidFuzz verification.")
+        else:
+            for i, g in enumerate(gaps, start=1):
+                badge = "Common Gap (2+ papers)" if g["type"] == "Common Gap" else "Single-Paper Gap"
+                with st.expander(
+                    f"Gap {i}: {badge} | Heuristic Confidence: {g['confidence_score']}/100 | Papers: {', '.join(g['paper_ids'])}",
+                    expanded=True,
+                ):
+                    st.markdown(f"**Description:** {g['description']}")
+                    st.markdown(
+                        f"**Verified Quotes:** {g['verified_quotes']} / {g['proposed_quotes']} proposed"
+                    )
+                    for ev in g["evidence"]:
+                        st.markdown(f"> **[{ev['paper_id']}, p.{ev['page']}]** \"{ev['quote']}\"")
+
+    # Tab 4: Citations
+    with tabs[3]:
+        st.caption(
+            "References are checked via real Crossref API lookups (no LLM judgment). "
+            "**\"Not found\" does not mean fake**—preprints, books, or older venues may not be indexed."
+        )
+        cits = res["citations"]
+        if not cits:
+            st.info("No references could be extracted from the uploaded PDFs.")
+        else:
+            cit_df = pd.DataFrame(cits)
+            st.dataframe(cit_df, use_container_width=True, hide_index=True)
+
+    # Tab 5: Related Papers
+    with tabs[4]:
+        st.caption(
+            "These papers from arXiv, Crossref, and Semantic Scholar are **suggestions only**, "
+            "not evidence for research gaps."
+        )
+        rel = res["related_papers"]
+        if not rel:
+            st.info("No related papers were returned.")
+        else:
+            st.dataframe(pd.DataFrame(rel), use_container_width=True, hide_index=True)
+
+    # Tab 6: Literature Review
+    with tabs[5]:
+        st.markdown(res["review_text"])
+
+
+if __name__ == "__main__":
+    main()
