@@ -50,9 +50,9 @@ SEMANTIC_SCHOLAR_API_URL = "https://api.semanticscholar.org/graph/v1/paper/searc
 
 REQUEST_TIMEOUT = 20
 GROQ_TIMEOUT = 60
-CHUNK_CHAR_LIMIT = 12000
-MAX_CHUNKS_PER_PAPER = 8
-INTER_CALL_SLEEP_SECONDS = 3.5
+CHUNK_CHAR_LIMIT = 8000
+MAX_CHUNKS_PER_PAPER = 3
+INTER_CALL_SLEEP_SECONDS = 2.0
 QUOTE_MATCH_THRESHOLD = 82  # RapidFuzz partial_ratio threshold (0-100)
 
 USER_AGENT = "MultiAgentResearchAssistant/1.0 (Academic Research Tool; Streamlit)"
