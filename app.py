@@ -1140,12 +1140,12 @@ class ResearchCoordinator:
 
 def main() -> None:
     st.set_page_config(
-        page_title="Multi-Agent AI Research Assistant",
+        page_title="PaperPilot AI — Multi-Agent AI Research Assistant",
         page_icon="📚",
         layout="wide",
     )
 
-    st.title("Multi-Agent AI Research Assistant")
+    st.title("PaperPilot AI — Multi-Agent AI Research Assistant")
     st.caption(
         "Upload up to 5 PDFs (max 10 MB each) to summarize, compare, verify quotes for research gaps, "
         "check citations via academic APIs, and export a literature review report."
