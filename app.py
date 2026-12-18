@@ -50,8 +50,11 @@ SEMANTIC_SCHOLAR_API_URL = "https://api.semanticscholar.org/graph/v1/paper/searc
 
 REQUEST_TIMEOUT = 20
 GROQ_TIMEOUT = 60
-CHUNK_CHAR_LIMIT = 8000
-MAX_CHUNKS_PER_PAPER = 3
+CHUNK_CHAR_LIMIT = 7000
+MAX_CHUNKS_PER_PAPER = 6
+REF_HEADING_RE = re.compile(
+    r"\n\s*(?:\d+[\.\)]\s*)?(references|bibliography|works cited)\s*\n", re.IGNORECASE
+)
 INTER_CALL_SLEEP_SECONDS = 2.0
 QUOTE_MATCH_THRESHOLD = 82  # RapidFuzz partial_ratio threshold (0-100)
 
@@ -336,13 +339,38 @@ class SummarizerAgent:
         "future_work",
     ]
 
-    def __init__(self, llm: GroqClient):
+    def __init__(self, llm: GroqClient, max_chunks: int = MAX_CHUNKS_PER_PAPER):
         self.llm = llm
+        self.max_chunks = max_chunks
+
+    @staticmethod
+    def _prepare_pages(pages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Drops the references section (already handled by the Citation agent)
+        and removes whitespace noise, so tokens go to the real content."""
+        out: List[Dict[str, Any]] = []
+        cut = False
+        start_search = max(1, len(pages) // 3)  # heading is never in the first third
+        for i, p in enumerate(pages):
+            if cut:
+                break
+            text = p["text"]
+            if i >= start_search:
+                m = REF_HEADING_RE.search("\n" + text)
+                if m:
+                    text = ("\n" + text)[: m.start()]
+                    cut = True
+            text = re.sub(r"-\n(?=[a-z])", "", text)      # de-hyphenate line breaks
+            text = re.sub(r"[ \t]+", " ", text)
+            text = re.sub(r"\n{2,}", "\n", text)
+            if text.strip():
+                out.append({"page": p["page"], "text": text})
+        return out or pages
 
     def _chunk_pages(
         self, pages: List[Dict[str, Any]]
     ) -> Tuple[List[Dict[str, Any]], List[int]]:
         """Groups pages into character-bounded chunks. Returns (chunks, skipped_pages)."""
+        pages = self._prepare_pages(pages)
         chunks: List[Dict[str, Any]] = []
         skipped_pages: List[int] = []
         current_text = ""
@@ -353,7 +381,7 @@ class SummarizerAgent:
             if len(block) > CHUNK_CHAR_LIMIT:
                 block = block[:CHUNK_CHAR_LIMIT]
             if current_text and len(current_text) + len(block) > CHUNK_CHAR_LIMIT:
-                if len(chunks) < MAX_CHUNKS_PER_PAPER:
+                if len(chunks) < self.max_chunks:
                     chunks.append({"pages": current_pages, "text": current_text})
                 else:
                     skipped_pages.extend(current_pages)
@@ -363,7 +391,7 @@ class SummarizerAgent:
             current_pages.append(p["page"])
 
         if current_text:
-            if len(chunks) < MAX_CHUNKS_PER_PAPER:
+            if len(chunks) < self.max_chunks:
                 chunks.append({"pages": current_pages, "text": current_text})
             else:
                 skipped_pages.extend(current_pages)
@@ -468,7 +496,7 @@ class PaperSearchAgent:
             )
             resp.raise_for_status()
             root = ET.fromstring(resp.text)
-            ns = {"atom": "[http://www.w3.org/2005/Atom](http://www.w3.org/2005/Atom)"}
+            ns = {"atom": "http://www.w3.org/2005/Atom"}
             items: List[Dict[str, Any]] = []
             for entry in root.findall("atom:entry", ns):
                 title = _normalize_whitespace(entry.findtext("atom:title", "", ns))
@@ -526,7 +554,7 @@ class PaperSearchAgent:
                         "authors": ", ".join(authors) or "Unknown",
                         "year": year or "N/A",
                         "doi": doi,
-                        "url": f"[https://doi.org/](https://doi.org/){doi}" if doi else raw_url,
+                        "url": f"https://doi.org/{doi}" if doi else raw_url,
                         "source": "Crossref",
                     }
                 )
@@ -564,7 +592,7 @@ class PaperSearchAgent:
                         "authors": ", ".join(authors) or "Unknown",
                         "year": str(row.get("year") or "N/A"),
                         "doi": doi,
-                        "url": raw_url or (f"[https://doi.org/](https://doi.org/){doi}" if doi else ""),
+                        "url": raw_url or (f"https://doi.org/{doi}" if doi else ""),
                         "source": "Semantic Scholar",
                     }
                 )
@@ -1045,10 +1073,10 @@ def generate_pdf_report(
 class ResearchCoordinator:
     """Runs all agents in order, shares outputs, handles errors, and reports progress."""
 
-    def __init__(self, api_key: str, model: str):
+    def __init__(self, api_key: str, model: str, max_chunks: int = MAX_CHUNKS_PER_PAPER):
         self.llm = GroqClient(api_key=api_key, model=model)
         self.reader = PDFReaderAgent()
-        self.summarizer = SummarizerAgent(self.llm)
+        self.summarizer = SummarizerAgent(self.llm, max_chunks)
         self.searcher = PaperSearchAgent()
         self.gap_agent = ResearchGapAgent(self.llm)
         self.citation_agent = CitationCheckerAgent()
@@ -1171,6 +1199,11 @@ def main() -> None:
         custom_model = st.text_input("Or enter custom Groq model ID", value="")
         selected_model = (custom_model.strip() or model_name).strip()
 
+        max_chunks = st.slider(
+            "Max chunks per paper", 2, 10, MAX_CHUNKS_PER_PAPER,
+            help="Higher = reads more pages but uses more Groq free-tier tokens.",
+        )
+
         st.divider()
         st.markdown("**Agents Pipeline**")
         st.markdown(
@@ -1204,7 +1237,7 @@ def main() -> None:
             progress_bar = st.progress(0)
             status_box = st.empty()
             try:
-                coordinator = ResearchCoordinator(api_key=api_key, model=selected_model)
+                coordinator = ResearchCoordinator(api_key=api_key, model=selected_model, max_chunks=max_chunks)
                 results = coordinator.run_pipeline(uploaded_files, progress_bar, status_box)
                 st.session_state["research_results"] = results
             except Exception as exc:
@@ -1276,7 +1309,7 @@ def main() -> None:
             ):
                 if s.get("skipped_pages"):
                     st.warning(
-                        f"Skipped pages due to free-tier chunk limits: {s['skipped_pages']}"
+                        f"Skipped pages due to the chunk limit: {s['skipped_pages']}. Increase 'Max chunks per paper' in the sidebar to read them."
                     )
                 st.markdown(f"**Objective:** {s.get('objective', 'Not stated')}")
                 st.markdown(f"**Method:** {s.get('method', 'Not stated')}")
